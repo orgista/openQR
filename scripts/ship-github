@@ -31,7 +31,8 @@ set -euo pipefail
 RELEASE_REPO=orgista/openQR
 RELEASE_NAME=OpenQR
 APK_PACKAGES="com.orgista.openqr"   # the Quest (Meta Horizon Store) build
-APK_CERT_SHA256=""                   # set to pin the release key; empty = signature only
+# The OpenQR release key: the certificate of the 1.0.60 Store build.
+APK_CERT_SHA256="7e133d6159ff188a64129052139830851df9e936a6d45c94ed652fea82f79d16"
 # --------------------------------------------------------------------------
 
 die() { echo "ship-github: $*" >&2; exit 1; }

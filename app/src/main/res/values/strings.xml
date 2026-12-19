@@ -1,23 +1,75 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">OpenQR</string>
-    <string name="logo_content_description">OpenQR icon</string>
-    <string name="status_tap_vr">Tap VR in Matterport to go immersive</string>
-    <string name="status_scanning">Scanning</string>
-    <string name="status_ready">Ready</string>
-    <string name="status_invalid_code">Unsupported code</string>
-    <string name="status_browser_missing">No app to open this</string>
-    <string name="status_permission_needed">Camera access</string>
-    <string name="status_permission_denied">Camera blocked</string>
+
+    <!-- State titles. status_scanning, status_camera_unavailable and
+         status_unsupported_device double as QuestCameraSession status signals. -->
+    <string name="status_permission_needed">Allow camera access</string>
+    <string name="status_permission_denied">Camera access is off</string>
+    <string name="status_ready">Auto scan is off</string>
+    <string name="status_scanning">Looking for codes…</string>
+    <string name="status_invalid_code">Can\'t open this code</string>
+    <string name="status_opening">Opening %1$s</string>
+    <string name="status_browser_missing">No app can open this</string>
     <string name="status_camera_unavailable">Camera busy</string>
-    <string name="status_unsupported_device">Quest 3 or 3S</string>
-    <string name="status_no_camera">No camera</string>
-    <string name="action_start_scan">Scan</string>
-    <string name="action_camera_mode">Camera mode</string>
+    <string name="status_unsupported_device">Quest 3 or 3S needed</string>
+    <string name="status_no_camera">No camera found</string>
+
+    <!-- State supporting lines -->
+    <string name="detail_permission_needed">OpenQR reads codes with the camera. Nothing is saved.</string>
+    <string name="detail_permission_denied">Needed to read codes. Turn it on in Settings.</string>
+    <string name="detail_ready">Turn it on to scan what\'s in view.</string>
+    <string name="detail_scanning">One code opens by itself.</string>
+    <string name="detail_opening_insecure">This site isn\'t secure.</string>
+    <string name="detail_browser_missing">Install one, then scan again.</string>
+    <string name="detail_camera_unavailable">Close other camera apps.</string>
+    <string name="detail_no_camera">Try a device with a camera.</string>
+
+    <!-- Actions -->
     <string name="action_grant_access">Allow camera</string>
-    <string name="action_open_settings">Open settings</string>
+    <string name="action_open_settings">Open Settings</string>
+    <string name="action_stop">Stop</string>
     <string name="action_rescan">Scan again</string>
-    <string name="action_unavailable">Unavailable</string>
-    <string name="action_scanning">Scanning</string>
-    <string name="action_opening">Opening</string>
+    <string name="action_try_again">Try again</string>
+    <string name="action_cancel">Cancel</string>
+    <string name="preview_show">Show camera preview</string>
+    <string name="preview_hide">Hide camera preview</string>
+    <string name="detail_tap_vr">Tap VR to go immersive</string>
+    <string name="status_join_wifi">Join %1$s?</string>
+    <string name="status_wifi_fallback">Join %1$s</string>
+    <string name="detail_wifi_fallback">Copy the password, then pick it in Wi-Fi.</string>
+    <string name="detail_wifi_fallback_open">Pick it in Wi-Fi settings.</string>
+    <string name="detail_password_copied">Pick it in Wi-Fi settings.</string>
+    <string name="status_saving_wifi">Finish in the pop-up</string>
+    <string name="status_network_saved">Network saved</string>
+    <string name="status_wifi_failed">Network not saved</string>
+    <string name="detail_wifi_failed">Scan again to retry.</string>
+    <string name="status_pair_bluetooth">Pair %1$s?</string>
+    <string name="detail_pair_bluetooth">Put it in pairing mode first.</string>
+    <string name="status_bluetooth_failed">Can\'t open Bluetooth</string>
+    <string name="action_join_network">Join network</string>
+    <string name="action_copy_password">Copy password</string>
+    <string name="action_wifi_settings">Open Wi-Fi settings</string>
+    <string name="action_bluetooth_settings">Open Bluetooth settings</string>
+    <string name="status_scanned">Scanned</string>
+    <string name="scanned_out_of_view">Not in view</string>
+    <string name="auto_scan">Auto scan</string>
+    <string name="action_resume">Resume</string>
+    <string name="action_compact">Compact</string>
+    <string name="compact_on">On</string>
+    <string name="compact_off">Off</string>
+    <string name="chip_unsupported">Can\'t open</string>
+    <string name="chip_youtube">YouTube</string>
+    <string name="chip_store">Meta Horizon Store</string>
+    <string name="chip_app">Open app</string>
+    <string name="chip_join">Join %1$s</string>
+    <string name="chip_pair">Pair %1$s</string>
+    <string name="chip_pair_unnamed">Pair device</string>
+    <string name="status_paused">Paused</string>
+    <string name="detail_paused">Nothing scanned for 10 minutes.</string>
+    <string name="compact_scanning">Scanning</string>
+    <string name="compact_scan">Scan</string>
+    <string name="compact_expand">Show full scanner</string>
+    <string name="compact_more">+%1$d</string>
+    <string name="compact_more_description">Show all %1$d destinations</string>
 </resources>

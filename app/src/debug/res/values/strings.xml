@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Debug builds install beside the store app (applicationIdSuffix .debug); this name tells them apart. -->
+<resources>
+    <string name="app_name">OpenQR Test</string>
+</resources>
