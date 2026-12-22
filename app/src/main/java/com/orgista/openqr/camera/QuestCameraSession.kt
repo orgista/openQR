@@ -52,7 +52,6 @@ class QuestCameraSession(
     private val resultHandler = Handler(Looper.getMainLooper())
     private val decodeEnabled = AtomicBoolean(false)
     @Volatile private var decodeGeneration = 0L
-    private val frameInFlight = AtomicBoolean(false)
     private val previewFrameInFlight = AtomicBoolean(false)
 
     @Volatile
@@ -140,9 +139,17 @@ class QuestCameraSession(
                 "orientation=${config.sensorOrientation}"
         )
 
+        // One frame at a time, counted per session: a frame of an earlier session that finishes
+        // late must not let this one take a second image. The reader holds only two.
+        val frameInFlight = AtomicBoolean(false)
         val reader = ImageReader.newInstance(analysisSize.width, analysisSize.height, ImageFormat.YUV_420_888, 2).apply {
             setOnImageAvailableListener({ reader ->
-                val image = reader.acquireLatestImage() ?: return@setOnImageAvailableListener
+                // Throws when the reader is full or was just closed; that frame is simply skipped.
+                val image = try {
+                    reader.acquireLatestImage()
+                } catch (_: IllegalStateException) {
+                    null
+                } ?: return@setOnImageAvailableListener
                 if (!frameInFlight.compareAndSet(false, true)) {
                     image.close()
                     return@setOnImageAvailableListener
@@ -297,14 +304,15 @@ class QuestCameraSession(
             threadToStop = backgroundThread
             backgroundThread = null
             backgroundHandler = null
+            // Reset together with the generation. Closing the camera below can take a while on
+            // a camera callback thread; a scan started meanwhile must not be switched off by it.
+            decodeEnabled.set(false)
+            previewFrameInFlight.set(false)
+            lastPreviewFrameAtMs = 0L
         }
         sessionToClose?.close()
         cameraToClose?.close()
         readerToClose?.close()
-        decodeEnabled.set(false)
-        frameInFlight.set(false)
-        previewFrameInFlight.set(false)
-        lastPreviewFrameAtMs = 0L
         stopBackgroundThread(threadToStop)
         return endedAt
     }
@@ -402,6 +410,8 @@ class QuestCameraSession(
         }
         sessionGeneration += 1
         cameraOpening = true
+        // Every session starts out decoding, whatever an earlier one left behind.
+        decodeEnabled.set(true)
         sessionGeneration
     }
 
