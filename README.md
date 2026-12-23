@@ -125,10 +125,10 @@ gh attestation verify openqr-quest-v1.1.0.apk --repo orgista/openQR
 **Maintainers:** add the version's section to `CHANGELOG.md`, build and sign the release, then publish with
 
 ```bash
-scripts/release-github X.Y.Z path/to/build-artifact
+scripts/ship-github --publish X.Y.Z path/to/openqr-quest-vX.Y.Z.apk
 ```
 
-The script tags `vX.Y.Z`, uses the CHANGELOG section as the notes and uploads the files with `SHA256SUMS`. Re-running it
+from a checkout of the commit it was built from. The script refuses an APK that is not the signed Quest build of that version, tags `vX.Y.Z`, uses the CHANGELOG section as the notes and uploads the files with `SHA256SUMS`. Re-running it
 replaces assets with the same name; pass the complete set of files again, and re-run the attestation workflow after. Full policy: [orgista release process](https://github.com/orgista/.github/blob/main/RELEASING.md).
 
 ## Contributing

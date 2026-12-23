@@ -19,12 +19,15 @@
 # Checks before publishing:
 #   - CHANGELOG.md has notes for <version>
 #   - .apk: apksigner verifies a v2+ signature, the package is one of
-#     APK_PACKAGES, versionName is <version>, and (if set) the signing
-#     certificate matches APK_CERT_SHA256 for the release package
+#     APK_PACKAGES, versionName is <version>, it is the Quest build and not
+#     debuggable, and (if set) the signing certificate matches
+#     APK_CERT_SHA256 for the release package
 #   - .dmg: codesign verifies it, it is signed with a Developer ID, the
 #     notarization ticket is stapled, Gatekeeper accepts it, and the app
 #     inside reports <version>
 #   - any other file type is refused
+#   - the version in app/version.properties is <version>; the tag goes on the
+#     commit of this checkout, so check out the commit the build was made from
 set -euo pipefail
 
 # --- per-project settings -------------------------------------------------
@@ -33,6 +36,9 @@ RELEASE_NAME=OpenQR
 APK_PACKAGES="com.orgista.openqr"   # the Quest (Meta Horizon Store) build
 # The OpenQR release key: the certificate of the 1.0.60 Store build.
 APK_CERT_SHA256="7e133d6159ff188a64129052139830851df9e936a6d45c94ed652fea82f79d16"
+# The play flavor shares package, version and key; these two tell the Quest build apart.
+APK_TARGET_SDK=34
+APK_PERMISSION="horizonos.permission.HEADSET_CAMERA"
 # --------------------------------------------------------------------------
 
 die() { echo "ship-github: $*" >&2; exit 1; }
@@ -58,7 +64,7 @@ while [ $# -gt 0 ]; do
     --dry-run) publish=0; shift ;;
     --check-changelog) check_only=1; shift ;;
     --no-verify) verify=0; shift ;;
-    -h|--help) sed -n '2,29p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,30p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     --) shift; break ;;
     -*) die "unknown option $1" ;;
     *) break ;;
@@ -96,6 +102,9 @@ check_apk() {
   for p in $APK_PACKAGES; do [ "$pkg" = "$p" ] && ok=1; done
   [ "$ok" = 1 ] || die "$apk is package '$pkg', expected one of: $APK_PACKAGES"
   [ "$vname" = "$version" ] || die "$apk is version $vname, not $version"
+  grep -qx "targetSdkVersion:'$APK_TARGET_SDK'" <<<"$badging" && grep -q "^uses-permission: name='$APK_PERMISSION'" <<<"$badging" \
+    || die "$apk is not the Quest build (needs targetSdk $APK_TARGET_SDK and $APK_PERMISSION)"
+  ! grep -q '^application-debuggable' <<<"$badging" || die "$apk is a debug build"
   if [ -n "${APK_CERT_SHA256:-}" ] && [ "$pkg" = "${APK_PACKAGES%% *}" ]; then
     digest="$(sed -nE 's/^Signer #1 certificate SHA-256 digest: ([0-9a-f]+)$/\1/p' <<<"$signer" | head -n 1)"
     [ "$digest" = "$APK_CERT_SHA256" ] || die "$apk is not signed with the release key (got ${digest:0:12}…)"
@@ -132,7 +141,9 @@ for f in "$@"; do
   esac
 done
 
-args=(--repo "$RELEASE_REPO" --name "$RELEASE_NAME")
+grep -qx "VERSION_NAME=$version" "$root/app/version.properties" || die "this checkout is not at version $version"
+# Without a target GitHub tags the tip of main, which may not be what was built.
+args=(--repo "$RELEASE_REPO" --name "$RELEASE_NAME" --target "$(git -C "$root" rev-parse HEAD)")
 [ "$draft" = 1 ] && args+=(--draft)
 [ "$publish" = 1 ] || args+=(--dry-run)
 cd "$root"
