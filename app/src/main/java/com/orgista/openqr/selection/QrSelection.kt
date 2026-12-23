@@ -173,6 +173,16 @@ class AutoOpenGuard(private val quietMs: Long = 30_000L, private val frameGapMs:
     // Wi-Fi code's contents include its password.
     private val lastSeen = mutableMapOf<String, Long>()
     private var lastFrameMs: Long? = null
+    private var holdFirstSeen = false
+
+    /** True while an opened code still has to leave view before it may open by itself again. */
+    val isHolding: Boolean get() = holdFirstSeen || lastSeen.isNotEmpty()
+
+    /**
+     * The system ended the process while an opened code was still held back. Which code it was
+     * is gone on purpose, so whatever is in view first is held back in its place.
+     */
+    fun restoreAfterProcessDeath() { if (!isHolding) holdFirstSeen = true }
 
     private fun fingerprint(raw: String): String =
         java.security.MessageDigest.getInstance("SHA-256").digest(raw.toByteArray()).joinToString("") { "%02x".format(it) }
@@ -193,6 +203,10 @@ class AutoOpenGuard(private val quietMs: Long = 30_000L, private val frameGapMs:
         }
         lastFrameMs = nowMs
         lastSeen.entries.removeAll { nowMs - it.value > quietMs }
+        if (holdFirstSeen && decoded.isNotEmpty()) {
+            holdFirstSeen = false
+            decoded.forEach { opened(it.raw, nowMs) }
+        }
         if (lastSeen.isNotEmpty()) decoded.forEach { code ->
             val key = fingerprint(code.raw)
             if (key in lastSeen) lastSeen[key] = nowMs

@@ -2,8 +2,8 @@
 <resources>
     <string name="app_name">OpenQR</string>
 
-    <!-- State titles. status_scanning, status_camera_unavailable and
-         status_unsupported_device double as QuestCameraSession status signals. -->
+    <!-- State titles. status_camera_unavailable and status_unsupported_device
+         double as QuestCameraSession status signals. -->
     <string name="status_permission_needed">Allow camera access</string>
     <string name="status_permission_denied">Camera access is off</string>
     <string name="status_ready">Auto scan is off</string>

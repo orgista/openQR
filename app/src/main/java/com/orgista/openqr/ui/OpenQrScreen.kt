@@ -274,7 +274,10 @@ private fun CompactScanner(
         }
         Row(Modifier.weight(1f), horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterHorizontally)) {
             chips.take(3).forEach { chip ->
-                CompactIcon(chip.kind.icon(), chip.label, { onPickCode(chip.raw) }, enabled = chip.enabled)
+                // Keyed by code: a press or focus never moves to the next code when one drops out.
+                key(chip.raw) {
+                    CompactIcon(chip.kind.icon(), chip.label, { onPickCode(chip.raw) }, enabled = chip.enabled)
+                }
             }
             if (chips.size > 3) {
                 CompactIcon(null, stringResource(R.string.compact_more_description, chips.size), onExpand,
@@ -440,21 +443,24 @@ private fun ScannedCodes(codes: List<ScannedCode>, scrollState: ScrollState, onP
     ) {
         val outOfView = stringResource(R.string.scanned_out_of_view)
         codes.forEach { (chip, inView) ->
-            val icon = chip.kind.icon()
-            LabelButton(
-                label = chip.label,
-                enabled = chip.enabled,
-                onClick = { onPickCode(chip.raw) },
-                leadingIcon = { Icon(imageVector = icon, contentDescription = null) },
-                style = ButtonStyle.Secondary,
-                expanded = true,
-                modifier = Modifier.fillMaxWidth().heightIn(min = ActionRowMinHeight)
-                    .alpha(if (inView) 1f else OUT_OF_VIEW_ALPHA)
-                    .semantics {
-                        contentDescription = chip.label
-                        if (!inView) stateDescription = outOfView
-                    },
-            )
+            // Keyed by code: a press or focus never moves to the next code when one drops out.
+            key(chip.raw) {
+                val icon = chip.kind.icon()
+                LabelButton(
+                    label = chip.label,
+                    enabled = chip.enabled,
+                    onClick = { onPickCode(chip.raw) },
+                    leadingIcon = { Icon(imageVector = icon, contentDescription = null) },
+                    style = ButtonStyle.Secondary,
+                    expanded = true,
+                    modifier = Modifier.fillMaxWidth().heightIn(min = ActionRowMinHeight)
+                        .alpha(if (inView) 1f else OUT_OF_VIEW_ALPHA)
+                        .semantics {
+                            contentDescription = chip.label
+                            if (!inView) stateDescription = outOfView
+                        },
+                )
+            }
         }
     }
 }
@@ -770,7 +776,8 @@ private fun AutoScanSwitch(checked: Boolean, onChange: (Boolean) -> Unit) {
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         Text(label, style = UiSetTheme.typography.body)
-        Switch(checked = checked, onCheckedChange = onChange, contentDescription = label)
+        // The row takes the tap, so the switch is not a second stop for keyboards and screen readers.
+        Switch(checked = checked, onCheckedChange = null)
     }
 }
 

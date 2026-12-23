@@ -104,7 +104,7 @@ class PayloadTest {
 
     @Test fun openingDestinations() {
         assertEquals("example.com", LinkRouter.destinationLabel("https://example.com"))
-        assertEquals("YouTube VR", LinkRouter.destinationLabel("https://youtu.be/video"))
+        assertEquals("YouTube", LinkRouter.destinationLabel("https://youtu.be/video"))
         assertEquals("Meta Horizon Store", LinkRouter.destinationLabel("https://oculus.com/experiences/quest/123/"))
         assertEquals("app", LinkRouter.destinationLabel("sample://open"))
         assertEquals("example.com", LinkRouter.destinationLabel("https://www.example.com"))

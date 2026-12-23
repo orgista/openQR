@@ -87,11 +87,12 @@ open class MainActivity : ComponentActivity() {
         ActivityResultContracts.RequestMultiplePermissions()
     ) {
         AppLogger.info("Permission result received: allGranted=${hasAllPermissions()}")
-        permanentDenial = requiredPermissions.any { permission ->
-            !shouldShowRequestPermissionRationale(permission) && !hasPermission(permission)
-        }
-        if (hasAllPermissions()) {
-            permanentDenial = false
+        val missing = requiredPermissions.filterNot(::hasPermission)
+        permanentDenial = ScanMemory.isPermanentDenial(
+            missing.associateWith(::shouldShowRequestPermissionRationale),
+        )
+        getSharedPreferences("ui", MODE_PRIVATE).edit().putBoolean("cameraRefused", permanentDenial).apply()
+        if (missing.isEmpty()) {
             renderReadyState()
             startAutoScanIfIdle()
         } else {
@@ -175,6 +176,7 @@ open class MainActivity : ComponentActivity() {
             permanentDenial = permanentDenial || savedInstanceState.getBoolean("permanentDenial")
             wifiScreensOpen = savedInstanceState.getInt("wifiScreensOpen")
             wifiAnswersToDrop = savedInstanceState.getInt("wifiAnswersToDrop")
+            if (savedInstanceState.getBoolean("codeOpened")) ScanMemory.autoOpenGuard.restoreAfterProcessDeath()
         }
         renderPermissionState()
         if (savedInstanceState != null && hasAllPermissions()) {
@@ -182,6 +184,9 @@ open class MainActivity : ComponentActivity() {
             // A scan is restarted by auto scan in onResume, never restored half-way.
             // The camera view keeps the saved preference, not its temporary off state.
             if (uiState == ScanUiState.Scanning) uiState = ScanUiState.Ready
+        }
+        if (savedInstanceState == null && hasAllPermissions() && intent?.getBooleanExtra(EXTRA_PAUSED, false) == true) {
+            uiState = ScanUiState.Paused
         }
         if (savedInstanceState == null) captureDebugPayload(intent)
     }
@@ -192,6 +197,8 @@ open class MainActivity : ComponentActivity() {
         outState.putBoolean("permanentDenial", permanentDenial)
         outState.putInt("wifiScreensOpen", wifiScreensOpen)
         outState.putInt("wifiAnswersToDrop", wifiAnswersToDrop)
+        // Only that a code was opened, never which one.
+        outState.putBoolean("codeOpened", ScanMemory.autoOpenGuard.isHolding)
         super.onSaveInstanceState(outState)
     }
 
@@ -254,6 +261,9 @@ open class MainActivity : ComponentActivity() {
         AppLogger.debug("MainActivity paused")
         clearPendingBrowserHandoff()
         clearPendingScanTimeout()
+        // onResume resets the screen after a handoff; the timer is only for a panel that
+        // stays resumed beside the opened app, and must not start the camera while paused.
+        mainHandler.removeCallbacks(handoffResetFallback)
         cameraSession.stop()
         clearPreviewFrame()
         clearCodeChoices()
@@ -356,6 +366,8 @@ open class MainActivity : ComponentActivity() {
     private fun switchWindow(toCompact: Boolean, manualSelection: Boolean = false, remember: Boolean = true) {
         // A confirmation that needs the full window borrows it; the next launch is compact again.
         if (remember) getSharedPreferences("ui", MODE_PRIVATE).edit().putBoolean("compact", toCompact).apply()
+        // Paused after the idle limit: only Resume turns the camera on again, not a new size.
+        val paused = uiState == ScanUiState.Paused
         clearPendingBrowserHandoff()
         clearPendingScanTimeout()
         scanRequested = false
@@ -365,6 +377,7 @@ open class MainActivity : ComponentActivity() {
         val target = if (toCompact) CompactActivity::class.java else MainActivity::class.java
         startActivity(Intent(this, target)
             .putExtra(EXTRA_MANUAL_SELECTION, manualSelection)
+            .putExtra(EXTRA_PAUSED, paused)
             .putExtra(DEBUG_SCENE_EXTRA, intent?.getStringExtra(DEBUG_SCENE_EXTRA))
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_MULTIPLE_TASK or
                 Intent.FLAG_ACTIVITY_LAUNCH_ADJACENT))
@@ -433,6 +446,10 @@ open class MainActivity : ComponentActivity() {
 
     private fun requestPermissions() {
         AppLogger.info("Requesting camera permissions")
+        ScanMemory.permissionRequested(
+            explained = requiredPermissions.filter(::shouldShowRequestPermissionRationale).toSet(),
+            refusedBefore = getSharedPreferences("ui", MODE_PRIVATE).getBoolean("cameraRefused", false),
+        )
         permissionLauncher.launch(requiredPermissions)
     }
 
@@ -451,11 +468,6 @@ open class MainActivity : ComponentActivity() {
     private fun startScanner() {
         clearPendingBrowserHandoff()
         clearPendingScanTimeout()
-        if (!cameraSession.hasUsableCamera()) {
-            AppLogger.warn("Passthrough camera not available on this device")
-            renderUnsupportedState()
-            return
-        }
         if (!hasAllPermissions()) {
             AppLogger.debug(
                 "Scanner start skipped: allPermissions=${hasAllPermissions()}"
@@ -697,7 +709,10 @@ open class MainActivity : ComponentActivity() {
         // Drop credentials before leaving OpenQR; Settings does the pairing/joining.
         renderReadyState()
         previewEnabled = previewBeforeOpening
-        runCatching { startActivity(Intent(action)) }.onFailure {
+        runCatching { startActivity(Intent(action)) }.onSuccess {
+            // Settings can open beside this panel without pausing it: scanning comes back anyway.
+            mainHandler.postDelayed(handoffResetFallback, HANDOFF_RESET_FALLBACK_MS)
+        }.onFailure {
             uiState = if (bluetooth) ScanUiState.BluetoothFailed else ScanUiState.WifiFailed
         }
     }
@@ -818,6 +833,7 @@ open class MainActivity : ComponentActivity() {
         const val VR_TAP_HINT_MS = 8000L
         const val DEBUG_PAYLOAD_EXTRA = "openqr.debug.payload"
         const val EXTRA_MANUAL_SELECTION = "openqr.manualSelection"
+        const val EXTRA_PAUSED = "openqr.paused"
         const val DEBUG_SCENE_EXTRA = "openqr.debug.scene"
         const val HEADSET_CAMERA_PERMISSION = "horizonos.permission.HEADSET_CAMERA"
     }

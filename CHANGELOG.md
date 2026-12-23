@@ -46,6 +46,10 @@ A new scanner screen, built with Meta's Horizon OS UI Set, and support for Wi-Fi
 - Websites that an installed app claims, such as YouTube links, no longer show "No app can open this".
 - Deep links written as a bare scheme (`myapp://`) are no longer rejected.
 - Buttons on the camera view no longer cover other codes or each other.
+- Links with a space, `|`, `{}` or a bare `%` in them open, as they do with a phone camera. Links that carry
+  another address in their path (`web.archive.org/web/2020/https://...`) open unchanged.
+- Website names with letters such as `ß` open the same site a browser opens (`faß.de`, not `fass.de`).
+- Closing the camera question without an answer no longer counts as a refusal: OpenQR can ask again.
 
 ### Build
 
@@ -55,6 +59,8 @@ A new scanner screen, built with Meta's Horizon OS UI Set, and support for Wi-Fi
 - New Gradle property `-PopenqrUnsignedRelease=true` builds an unsigned release APK, so the release key can stay
   on the machine that signs it.
 - CI also builds the minified `managed` variant and runs lint.
+- `scripts/ship-github` accepts only the signed Quest build and tags the commit it was built from. The release
+  attestation refuses files that are missing from `SHA256SUMS`.
 
 ## 1.0.60 - 2026-10-14
 

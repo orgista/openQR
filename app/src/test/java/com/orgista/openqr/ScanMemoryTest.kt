@@ -10,6 +10,37 @@ class ScanMemoryTest {
         ScanMemory.takePendingPick()
         ScanMemory.askedForPermission = false
         ScanMemory.permanentDenial = false
+        ScanMemory.isPermanentDenial(emptyMap())
+    }
+
+    private fun ask(explained: Boolean, explainedAfter: Boolean, refusedBefore: Boolean = false): Boolean {
+        ScanMemory.permissionRequested(if (explained) setOf("camera") else emptySet(), refusedBefore)
+        return ScanMemory.isPermanentDenial(mapOf("camera" to explainedAfter))
+    }
+
+    @Test fun dismissingTheFirstPromptIsNotAPermanentDenial() {
+        assertEquals(false, ask(explained = false, explainedAfter = false))
+    }
+
+    @Test fun askingAgainWithoutAnyAnswerLeadsToSettings() {
+        ask(explained = false, explainedAfter = false)
+        assertEquals(true, ask(explained = false, explainedAfter = false))
+    }
+
+    @Test fun theSecondRefusalIsPermanent() {
+        assertEquals(false, ask(explained = false, explainedAfter = true))
+        assertEquals(true, ask(explained = true, explainedAfter = false))
+    }
+
+    @Test fun aPermanentDenialOfAnEarlierRunIsKnownAtOnce() {
+        assertEquals(true, ask(explained = false, explainedAfter = false, refusedBefore = true))
+    }
+
+    @Test fun grantingClearsTheHistory() {
+        ask(explained = false, explainedAfter = false)
+        ScanMemory.permissionRequested(emptySet(), refusedBefore = false)
+        assertEquals(false, ScanMemory.isPermanentDenial(emptyMap()))
+        assertEquals(false, ask(explained = false, explainedAfter = false))
     }
 
     @Test fun nothingPendingAtFirst() {

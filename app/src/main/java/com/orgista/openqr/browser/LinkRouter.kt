@@ -8,6 +8,7 @@ import android.os.Build
 import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.icu.text.IDNA
 import android.net.Uri
 import androidx.core.net.toUri
 import com.orgista.openqr.logging.AppLogger
@@ -37,6 +38,8 @@ object LinkRouter {
     // A launcher link with nothing after the slashes (instagram://). java.net.URI
     // rejects the empty authority, so it is matched before URI parsing.
     private val bareAppLinkPattern = Regex("^([A-Za-z][A-Za-z0-9+.-]*)://$")
+
+    private const val hexDigits = "0123456789abcdefABCDEF"
 
     private val youTubeHosts = setOf("youtube.com", "www.youtube.com", "m.youtube.com", "youtu.be")
 
@@ -100,7 +103,9 @@ object LinkRouter {
             }
             // Intent filters match scheme and host case-sensitively, and QR codes in
             // alphanumeric mode are often all-caps (HTTPS://EXAMPLE.COM/…).
-            val normalized = uri.normalize().toASCIIString()
+            // normalize() resolves "/../" but also merges "//", which breaks links that carry
+            // another address in their path (web.archive.org/web/2020/https://…).
+            val normalized = (if ("//" in uri.rawPath.orEmpty()) uri else uri.normalize()).toASCIIString()
             val authority = uri.rawAuthority
             val lowered = scheme + normalized.substring(rawScheme.length)
                 .replaceFirst("//$authority", "//${authority.lowercase()}")
@@ -117,8 +122,38 @@ object LinkRouter {
         return ParsedLink.App(scheme + uri.toASCIIString().substring(rawScheme.length))
     }
 
+    /**
+     * Printed codes often hold characters java.net.URI refuses and every browser opens: spaces,
+     * "|", "{}", a bare "%". They are escaped behind the host only. A malformed host is still
+     * refused, so the site on the label is always the site that opens.
+     */
+    private fun escapeBehindHost(value: String): String {
+        val scheme = value.indexOf("://")
+        if (scheme < 0) return value
+        val start = value.indexOfAny(charArrayOf('/', '?', '#', '\\'), scheme + 3)
+        // A browser reads a backslash up to the query as a slash, here it stays refused.
+        if (start < 0 || value[start] == '\\') return value
+        var part = '/'
+        return buildString {
+            append(value, 0, start)
+            for (index in start until value.length) {
+                val char = value[index]
+                val escape = when (char) {
+                    '%' -> value.length < index + 3 || !value.substring(index + 1, index + 3).all { it in hexDigits }
+                    '[', ']' -> part == '/'
+                    '\\' -> part != '/'
+                    '#' -> part == '#'
+                    else -> char in "\"<>^`{|}" || Character.isSpaceChar(char)
+                }
+                if (char == '#' || (char == '?' && part == '/')) part = char
+                append(if (escape) URLEncoder.encode(char.toString(), "UTF-8").replace("+", "%20") else char)
+            }
+        }
+    }
+
     /** java.net.URI leaves Unicode (IDN) hosts null; retry with the host punycoded. */
-    private fun parseUri(value: String): URI? {
+    private fun parseUri(raw: String): URI? {
+        val value = if (runCatching { URI(raw) }.isSuccess) raw else escapeBehindHost(raw)
         val uri = runCatching { URI(value) }.getOrNull() ?: return null
         val authority = uri.rawAuthority
         if (uri.host != null || authority == null || '@' in authority) {
@@ -127,7 +162,7 @@ object LinkRouter {
         val colon = authority.lastIndexOf(':').takeIf { it > authority.lastIndexOf(']') } ?: -1
         val host = if (colon >= 0) authority.substring(0, colon) else authority
         val port = if (colon >= 0) authority.substring(colon) else ""
-        val ascii = runCatching { IDN.toASCII(host, IDN.USE_STD3_ASCII_RULES) }.getOrNull() ?: return uri
+        val ascii = hostToAscii(host) ?: return uri
         if (ascii == host) {
             return uri
         }
@@ -138,6 +173,17 @@ object LinkRouter {
         val rebuilt = value.substring(0, start) + ascii + port + value.substring(start + authority.length)
         return runCatching { URI(rebuilt) }.getOrNull()?.takeIf { it.host != null } ?: uri
     }
+
+    /**
+     * java.net.IDN follows the 2003 rules, which turn faß.de into fass.de: another site than
+     * browsers open. Hosts with one of the letters that changed go through the current rules.
+     */
+    private fun hostToAscii(host: String): String? = runCatching {
+        if (host.none { it in "\u00DF\u1E9E\u03C2\u200C\u200D" }) return@runCatching IDN.toASCII(host, IDN.USE_STD3_ASCII_RULES)
+        val info = IDNA.Info()
+        val rules = IDNA.NONTRANSITIONAL_TO_ASCII or IDNA.USE_STD3_RULES or IDNA.CHECK_BIDI or IDNA.CHECK_CONTEXTJ
+        IDNA.getUTS46Instance(rules).nameToASCII(host, StringBuilder(), info).toString().takeUnless { info.hasErrors() }
+    }.getOrNull()
 
     fun isYouTubeHost(host: String?): Boolean =
         host != null && host.lowercase() in youTubeHosts
@@ -255,12 +301,20 @@ object LinkRouter {
         "ac", "co", "com", "edu", "gob", "go", "gov", "ltd", "mil", "ne", "net", "nhs", "nic", "or", "org", "plc", "sch",
     )
 
-    /** The part of a host that names who owns it: example.com, example.co.uk. */
+    // Hosting services that give every customer a subdomain: the customer has to stay readable.
+    private val hostingDomains = setOf(
+        "github.io", "gitlab.io", "pages.dev", "workers.dev", "web.app", "firebaseapp.com", "netlify.app", "vercel.app",
+        "herokuapp.com", "onrender.com", "azurewebsites.net", "cloudfront.net", "myshopify.com", "square.site",
+        "wixsite.com", "wordpress.com", "blogspot.com", "weebly.com", "webflow.io", "notion.site", "carrd.co",
+    )
+
+    /** The part of a host that names who owns it: example.com, example.co.uk, example.github.io. */
     internal fun registrableDomain(host: String): String {
         val labels = host.split('.')
         if (labels.size <= 2 || labels.all { label -> label.all(Char::isDigit) }) return host
         val countryDomain = labels.last().length == 2 && labels[labels.size - 2] in countrySecondLevels
-        return labels.takeLast(if (countryDomain) 3 else 2).joinToString(".")
+        val hosted = labels.takeLast(2).joinToString(".") in hostingDomains
+        return labels.takeLast(if (countryDomain || hosted) 3 else 2).joinToString(".")
     }
 
     /**
@@ -279,9 +333,12 @@ object LinkRouter {
         null -> null
         is ParsedLink.App -> "app"
         is ParsedLink.Web -> when {
-            isYouTubeUrl(link.value) -> "YouTube VR"
+            isYouTubeUrl(link.value) -> "YouTube"
             isMetaStoreUrl(rewrite(link.value)) -> "Meta Horizon Store"
-            else -> URI(link.value).host?.removePrefix("www.")?.let { shortHost(it, maxHost) }
+            // The rewritten link is the one that opens.
+            else -> URI(rewrite(link.value)).host?.let { host ->
+                shortHost(host.removePrefix("www.").takeIf { '.' in it } ?: host, maxHost)
+            }
         }
     }
 
@@ -368,7 +425,7 @@ object LinkRouter {
                 val intent = viewIntent(uri).setClassName(YOUTUBE_VR_PACKAGE, component)
                 if (tryStart(activity, intent)) {
                     AppLogger.info("Opened link in YouTube VR")
-                    return RouteResult.Launched(LaunchTarget.YouTubeVr, "YouTube VR")
+                    return RouteResult.Launched(LaunchTarget.YouTubeVr, "YouTube")
                 }
             }
             AppLogger.warn("YouTube VR handoff failed; falling back to generic routing")

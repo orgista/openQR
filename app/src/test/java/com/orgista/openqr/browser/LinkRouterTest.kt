@@ -22,6 +22,58 @@ class LinkRouterTest {
     }
 
     @Test
+    fun `the label names the site that opens`() {
+        assertEquals("www.com", LinkRouter.destinationLabel("https://www.com/"))
+        assertEquals("example.com", LinkRouter.destinationLabel("https://www.example.com/"))
+        assertEquals("my.matterport.com", LinkRouter.destinationLabel("https://discover.matterport.com/space/AbC123xyz"))
+        // On a hosting service the customer is the owner, not the service.
+        assertEquals("\u2026.alice.github.io", LinkRouter.destinationLabel("https://documentation.alice.github.io/"))
+        assertEquals("\u2026mmer-festival.pages.dev", LinkRouter.destinationLabel("https://the-big-summer-festival.pages.dev/"))
+    }
+
+    @Test
+    fun `letters the old host rules replace never lead to another site`() {
+        // The current rules live in Android, not in this JVM: the emulator check covers the
+        // address that opens. Here the link may only be refused, never turned into fass.de.
+        listOf("https://fa\u00df.de/menu", "https://a\u200db.example/").forEach { assertNull(it, LinkRouter.parse(it)) }
+    }
+
+    @Test
+    fun `an address inside the path keeps both slashes`() {
+        listOf(
+            "https://web.archive.org/web/2020/https://example.com/x",
+            "https://example.com/a//b?u=https://example.org//c",
+        ).forEach { assertEquals(LinkRouter.ParsedLink.Web(it), LinkRouter.parse(it)) }
+        assertEquals(LinkRouter.ParsedLink.Web("https://example.com/b"), LinkRouter.parse("https://example.com/a/../b"))
+    }
+
+    @Test
+    fun `opens links with characters that browsers accept`() {
+        mapOf(
+            "https://example.com/My Menu.pdf" to "https://example.com/My%20Menu.pdf",
+            "https://example.com/?text=Hi there|you" to "https://example.com/?text=Hi%20there%7Cyou",
+            "https://example.com/?d={\"id\":1}" to "https://example.com/?d=%7B%22id%22:1%7D",
+            "https://example.com/100%" to "https://example.com/100%25",
+            "https://example.com/100% off%20now" to "https://example.com/100%25%20off%20now",
+            "https://example.com/a[1] b?f[]=2" to "https://example.com/a%5B1%5D%20b?f[]=2",
+            "https://example.com?q=a\\b" to "https://example.com?q=a%5Cb",
+            "https://example.com/#a#b" to "https://example.com/#a%23b",
+            "https://ex\u00e4mple.com/a b" to "https://xn--exmple-cua.com/a%20b",
+        ).forEach { (raw, opened) -> assertEquals(LinkRouter.ParsedLink.Web(opened), LinkRouter.parse(raw)) }
+        assertEquals("example.com", LinkRouter.destinationLabel("https://example.com/My Menu.pdf"))
+        assertEquals(LinkRouter.ParsedLink.App("myapp://open?q=a%20b"), LinkRouter.parse("myapp://open?q=a b"))
+    }
+
+    @Test
+    fun `a malformed host is refused, never repaired`() {
+        listOf(
+            "https://example.org\\@example.com/", "https://example.org\\.example.com/a b", "https://exam ple.com/",
+            "https://example.com Open us", "https://user@example.com/a b", "https://example.com|x/a b",
+            "https://example.com/a\\b", "https://example.com/a\nb", "intent://a b/c d#Intent;end", "javascript://x/a b",
+        ).forEach { assertNull(it, LinkRouter.parse(it)) }
+    }
+
+    @Test
     fun `rejects unsupported schemes`() {
         assertNull(LinkRouter.parse("javascript:alert(1)"))
         assertNull(LinkRouter.parse("intent://example.com"))

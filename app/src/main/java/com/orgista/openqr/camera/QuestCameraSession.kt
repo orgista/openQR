@@ -21,9 +21,8 @@ import android.util.Size
 import com.orgista.openqr.selection.DecodedQr
 import com.orgista.openqr.R
 import com.orgista.openqr.logging.AppLogger
-import java.util.concurrent.Executor
+import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
-import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.atomic.AtomicBoolean
 
 class QuestCameraSession(
@@ -37,22 +36,10 @@ class QuestCameraSession(
     private val appContext = context.applicationContext
     private val cameraManager = appContext.getSystemService(CameraManager::class.java)
     private val decoder = QrCodeDecoder()
-    private val cameraExecutor = Executors.newSingleThreadExecutor()
-    // Camera2 keeps dispatching close callbacks (device/session onClosed) after
-    // release() shuts the executor down; dropping those is harmless, while a
-    // RejectedExecutionException thrown on a framework thread would kill the app.
-    private val camera2Executor = Executor { task ->
-        try {
-            cameraExecutor.execute(task)
-        } catch (_: RejectedExecutionException) {
-            AppLogger.debug("Dropped Camera2 callback after release")
-        }
-    }
     private val stateLock = Any()
     private val resultHandler = Handler(Looper.getMainLooper())
     private val decodeEnabled = AtomicBoolean(false)
     @Volatile private var decodeGeneration = 0L
-    private val previewFrameInFlight = AtomicBoolean(false)
 
     @Volatile
     private var backgroundThread: HandlerThread? = null
@@ -72,9 +59,7 @@ class QuestCameraSession(
     @Volatile
     private var knownConfig: CameraConfig? = null
     private var cameraOpening = false
-    private var pendingCameraOpens = 0
     private var released = false
-    private var cameraExecutorShutdown = false
 
     private val previewWanted = AtomicBoolean(false)
 
@@ -103,34 +88,36 @@ class QuestCameraSession(
     // Quest passthrough when the Meta camera metadata exists, otherwise the
     // device's ordinary back camera — the rest of the pipeline is plain
     // Camera2 and doesn't care which one feeds it.
-    fun hasUsableCamera(): Boolean = simulatedScene != null || findCameraConfig() != null
+    // A camera that was found is remembered for the next start; a failed open forgets it.
+    // Throws when the camera service cannot be asked, which is not the same as no camera.
+    private fun findCameraConfig(): CameraConfig? = knownConfig
+        ?: (findPassthroughConfig() ?: if (passthroughOnly) null else findStandardConfig())
+            ?.also { knownConfig = it }
 
-    // The camera service can drop out (CameraAccessException, IllegalArgumentException
-    // for a camera that vanished mid-enumeration); report "no camera" instead of crashing.
-    // A camera that was found is remembered, so a scan start asks the service once, not
-    // twice; a failed open forgets it.
-    private fun findCameraConfig(): CameraConfig? = knownConfig ?: runCatching {
-        findPassthroughConfig() ?: if (passthroughOnly) null else findStandardConfig()
-    }.onFailure { AppLogger.warn("Camera discovery failed: ${it.javaClass.simpleName}") }
-        .getOrNull()?.also { knownConfig = it }
-
-    @SuppressLint("MissingPermission")
     fun start() {
         simulatedScene?.let { it.start(); return }
         val generation = beginSession() ?: return
+        cameraExecutor.execute { open(generation) }
+    }
 
-        val config = findCameraConfig()
+    @SuppressLint("MissingPermission")
+    private fun open(generation: Long) {
+        val config = try {
+            findCameraConfig()
+        } catch (e: Exception) {
+            // CameraAccessException, or IllegalArgumentException for a camera that vanished.
+            handleCameraOpenFailure(generation, e)
+            return
+        }
         if (config == null) {
-            finishOpening(generation)
             AppLogger.warn("No usable Camera2 configuration found")
-            dispatchStatus(R.string.status_unsupported_device)
+            stop(generation)?.let { report(it, R.string.status_unsupported_device) }
             return
         }
 
         val analysisSize = chooseAnalysisSize(config.analysisOutputSizes)?.let { Size(it.width, it.height) } ?: run {
-            finishOpening(generation)
             AppLogger.error("Unable to select a passthrough camera output size")
-            dispatchStatus(R.string.status_camera_unavailable)
+            stop(generation)?.let(::reportFailure)
             return
         }
         val handler = startBackgroundThread(generation) ?: return
@@ -155,36 +142,31 @@ class QuestCameraSession(
                     return@setOnImageAvailableListener
                 }
 
-                try {
-                    cameraExecutor.execute {
-                        try {
-                            image.use { latest ->
-                                if (!isCurrentSession(generation)) {
-                                    return@use
-                                }
-                                maybeDispatchPreviewFrame(latest)
-                                if (!decodeEnabled.get()) {
-                                    return@use
-                                }
-                                val decodingGeneration = decodeGeneration
-                                val results = decoder.decode(latest).map { code ->
-                                    code.copy(bounds = code.bounds?.rotateClockwise(activeSensorOrientation))
-                                }
-                                resultHandler.post {
-                                    if (isCurrentSession(generation) && decodeEnabled.get() &&
-                                        decodeGeneration == decodingGeneration
-                                    ) onQrDetected(results)
-                                }
+                cameraExecutor.execute {
+                    try {
+                        image.use { latest ->
+                            if (!isCurrentSession(generation)) {
+                                return@use
                             }
-                        } catch (t: Throwable) {
-                            AppLogger.error("QR decode pipeline failed")
-                        } finally {
-                            frameInFlight.set(false)
+                            maybeDispatchPreviewFrame(latest)
+                            if (!decodeEnabled.get()) {
+                                return@use
+                            }
+                            val decodingGeneration = decodeGeneration
+                            val results = decoder.decode(latest).map { code ->
+                                code.copy(bounds = code.bounds?.rotateClockwise(activeSensorOrientation))
+                            }
+                            resultHandler.post {
+                                if (isCurrentSession(generation) && decodeEnabled.get() &&
+                                    decodeGeneration == decodingGeneration
+                                ) onQrDetected(results)
+                            }
                         }
+                    } catch (t: Throwable) {
+                        AppLogger.error("QR decode pipeline failed")
+                    } finally {
+                        frameInFlight.set(false)
                     }
-                } catch (_: RejectedExecutionException) {
-                    image.close()
-                    frameInFlight.set(false)
                 }
             }, handler)
         }
@@ -203,62 +185,45 @@ class QuestCameraSession(
             return
         }
 
-        val openResolved = AtomicBoolean(false)
-        if (!registerCameraOpen(generation)) {
-            return
-        }
-
         try {
-            cameraManager.openCamera(config.cameraId, camera2Executor, object : CameraDevice.StateCallback() {
+            cameraManager.openCamera(config.cameraId, cameraExecutor, object : CameraDevice.StateCallback() {
                 override fun onOpened(camera: CameraDevice) {
-                    try {
-                        val accepted = synchronized(stateLock) {
-                            if (!isCurrentSessionLocked(generation)) {
-                                false
-                            } else {
-                                cameraOpening = false
-                                cameraDevice = camera
-                                true
-                            }
+                    val accepted = synchronized(stateLock) {
+                        if (!isCurrentSessionLocked(generation)) {
+                            false
+                        } else {
+                            cameraOpening = false
+                            cameraDevice = camera
+                            true
                         }
-                        if (!accepted) {
-                            camera.close()
-                            return
-                        }
-
-                        AppLogger.info("Passthrough camera opened")
-                        createSession(camera, reader.surface, handler, generation)
-                    } finally {
-                        resolveCameraOpen(openResolved)
                     }
+                    if (!accepted) {
+                        camera.close()
+                        return
+                    }
+
+                    AppLogger.info("Passthrough camera opened")
+                    createSession(camera, reader.surface, handler, generation)
                 }
 
                 override fun onDisconnected(camera: CameraDevice) {
-                    try {
-                        AppLogger.warn("Passthrough camera disconnected")
-                        camera.close()
-                        stop(generation)?.let(::reportFailure)
-                    } finally {
-                        resolveCameraOpen(openResolved)
-                    }
+                    AppLogger.warn("Passthrough camera disconnected")
+                    camera.close()
+                    stop(generation)?.let(::reportFailure)
                 }
 
                 override fun onError(camera: CameraDevice, error: Int) {
-                    try {
-                        AppLogger.error("Passthrough camera error code=$error")
-                        camera.close()
-                        stop(generation)?.let(::reportFailure)
-                    } finally {
-                        resolveCameraOpen(openResolved)
-                    }
+                    AppLogger.error("Passthrough camera error code=$error")
+                    camera.close()
+                    stop(generation)?.let(::reportFailure)
                 }
             })
         } catch (e: CameraAccessException) {
-            handleCameraOpenFailure(generation, openResolved, e)
+            handleCameraOpenFailure(generation, e)
         } catch (e: IllegalArgumentException) {
-            handleCameraOpenFailure(generation, openResolved, e)
+            handleCameraOpenFailure(generation, e)
         } catch (e: SecurityException) {
-            handleCameraOpenFailure(generation, openResolved, e)
+            handleCameraOpenFailure(generation, e)
         }
     }
 
@@ -268,53 +233,47 @@ class QuestCameraSession(
     }
 
     fun release() {
-        synchronized(stateLock) {
-            if (released) {
-                return
-            }
-            released = true
-        }
+        synchronized(stateLock) { released = true }
         stop()
-        maybeShutdownCameraExecutor()
     }
 
     /** Ends that session if it is still the current one; the result names the state it left. */
     private fun stop(generation: Long): Long? = stopInternal(generation)
 
+    /**
+     * The session ends here, at once; the camera itself is closed on the camera thread. That
+     * keeps slow camera calls off the main thread, and a frame that is still being read is
+     * finished before the reader closes and frees its memory.
+     */
     private fun stopInternal(expectedGeneration: Long?): Long? {
         AppLogger.debug("Stopping scanner session")
-        var sessionToClose: CameraCaptureSession? = null
-        var cameraToClose: CameraDevice? = null
-        var readerToClose: ImageReader? = null
-        var threadToStop: HandlerThread? = null
-        val endedAt: Long
         synchronized(stateLock) {
             if (expectedGeneration != null && sessionGeneration != expectedGeneration) {
                 return null
             }
             sessionGeneration += 1
-            endedAt = sessionGeneration
             cameraOpening = false
-            sessionToClose = captureSession
+            // Reset together with the generation, so that it cannot switch off a later scan.
+            decodeEnabled.set(false)
+            lastPreviewFrameAtMs = 0L
+            val session = captureSession
+            val camera = cameraDevice
+            val reader = imageReader
             captureSession = null
-            cameraToClose = cameraDevice
             cameraDevice = null
-            readerToClose = imageReader
             imageReader = null
-            threadToStop = backgroundThread
+            backgroundThread?.quitSafely()
             backgroundThread = null
             backgroundHandler = null
-            // Reset together with the generation. Closing the camera below can take a while on
-            // a camera callback thread; a scan started meanwhile must not be switched off by it.
-            decodeEnabled.set(false)
-            previewFrameInFlight.set(false)
-            lastPreviewFrameAtMs = 0L
+            if (session != null || camera != null || reader != null) {
+                cameraExecutor.execute {
+                    session?.close()
+                    camera?.close()
+                    reader?.close()
+                }
+            }
+            return sessionGeneration
         }
-        sessionToClose?.close()
-        cameraToClose?.close()
-        readerToClose?.close()
-        stopBackgroundThread(threadToStop)
-        return endedAt
     }
 
     private fun createSession(
@@ -325,45 +284,33 @@ class QuestCameraSession(
     ) {
         val callback = object : CameraCaptureSession.StateCallback() {
             override fun onConfigured(session: CameraCaptureSession) {
-                var configurationError: Exception? = null
-                val configured = synchronized(stateLock) {
-                    if (!isCurrentSessionLocked(generation) || cameraDevice !== camera) {
-                        false
-                    } else {
-                        try {
-                            val request = camera.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
-                                addTarget(imageSurface)
-                                set(
-                                    CaptureRequest.CONTROL_AF_MODE,
-                                    CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE
-                                )
-                                set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
-                            }.build()
-                            session.setRepeatingRequest(request, null, handler)
-                            captureSession = session
-                            true
-                        } catch (e: CameraAccessException) {
-                            configurationError = e
-                            false
-                        } catch (e: IllegalStateException) {
-                            configurationError = e
-                            false
-                        }
-                    }
-                }
-                if (!configured) {
+                if (!isCurrentSession(generation)) {
                     session.close()
-                    if (configurationError != null) {
-                        AppLogger.error("Unable to start camera capture session", configurationError)
-                        stop(generation)?.let(::reportFailure)
-                    }
                     return
                 }
-
-                AppLogger.info("Camera capture session configured")
-                if (isCurrentSession(generation)) {
-                    dispatchStatus(R.string.status_scanning)
+                try {
+                    val request = camera.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
+                        addTarget(imageSurface)
+                        set(
+                            CaptureRequest.CONTROL_AF_MODE,
+                            CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE
+                        )
+                        set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
+                    }.build()
+                    session.setRepeatingRequest(request, null, handler)
+                } catch (e: CameraAccessException) {
+                    failSession(session, generation, e)
+                    return
+                } catch (e: IllegalStateException) {
+                    failSession(session, generation, e)
+                    return
                 }
+                // A scan that ended meanwhile has queued the close of this camera, and that
+                // closes this session with it.
+                synchronized(stateLock) {
+                    if (isCurrentSessionLocked(generation)) captureSession = session
+                }
+                AppLogger.info("Camera capture session configured")
             }
 
             override fun onConfigureFailed(session: CameraCaptureSession) {
@@ -373,30 +320,27 @@ class QuestCameraSession(
             }
         }
 
-        var creationError: Exception? = null
-        synchronized(stateLock) {
-            if (!isCurrentSessionLocked(generation) || cameraDevice !== camera) {
-                return
-            }
-            try {
-                camera.createCaptureSession(
-                    SessionConfiguration(
-                        SessionConfiguration.SESSION_REGULAR,
-                        listOf(OutputConfiguration(imageSurface)),
-                        camera2Executor,
-                        callback
-                    )
+        if (!isCurrentSession(generation)) return
+        try {
+            camera.createCaptureSession(
+                SessionConfiguration(
+                    SessionConfiguration.SESSION_REGULAR,
+                    listOf(OutputConfiguration(imageSurface)),
+                    cameraExecutor,
+                    callback
                 )
-            } catch (e: CameraAccessException) {
-                creationError = e
-            } catch (e: IllegalStateException) {
-                creationError = e
-            }
+            )
+        } catch (e: CameraAccessException) {
+            failSession(null, generation, e)
+        } catch (e: IllegalStateException) {
+            failSession(null, generation, e)
         }
-        if (creationError != null) {
-            AppLogger.error("Unable to create camera capture session", creationError)
-            stop(generation)?.let(::reportFailure)
-        }
+    }
+
+    private fun failSession(session: CameraCaptureSession?, generation: Long, error: Exception) {
+        AppLogger.error("Unable to start camera capture session", error)
+        session?.close()
+        stop(generation)?.let(::reportFailure)
     }
 
     private fun beginSession(): Long? = synchronized(stateLock) {
@@ -413,14 +357,6 @@ class QuestCameraSession(
         // Every session starts out decoding, whatever an earlier one left behind.
         decodeEnabled.set(true)
         sessionGeneration
-    }
-
-    private fun finishOpening(generation: Long) {
-        synchronized(stateLock) {
-            if (sessionGeneration == generation) {
-                cameraOpening = false
-            }
-        }
     }
 
     private fun isCurrentSession(generation: Long): Boolean = synchronized(stateLock) {
@@ -443,62 +379,10 @@ class QuestCameraSession(
         }
     }
 
-    private fun stopBackgroundThread(thread: HandlerThread?) {
-        AppLogger.debug("Stopping camera background thread")
-        thread?.quitSafely()
-        if (thread != null && thread !== Thread.currentThread()) {
-            try {
-                // Bounded: the handler only runs short camera callbacks, and a stuck
-                // camera service must not hold the main thread past an ANR.
-                thread.join(STOP_JOIN_TIMEOUT_MS)
-                if (thread.isAlive) AppLogger.warn("Camera thread still stopping after ${STOP_JOIN_TIMEOUT_MS}ms")
-            } catch (_: InterruptedException) {
-                Thread.currentThread().interrupt()
-            }
-        }
-    }
-
-    private fun registerCameraOpen(generation: Long): Boolean = synchronized(stateLock) {
-        if (!isCurrentSessionLocked(generation) || !cameraOpening) {
-            return@synchronized false
-        }
-        pendingCameraOpens += 1
-        true
-    }
-
-    private fun resolveCameraOpen(openResolved: AtomicBoolean) {
-        if (!openResolved.compareAndSet(false, true)) {
-            return
-        }
-        synchronized(stateLock) {
-            pendingCameraOpens -= 1
-        }
-        maybeShutdownCameraExecutor()
-    }
-
-    private fun handleCameraOpenFailure(
-        generation: Long,
-        openResolved: AtomicBoolean,
-        error: Exception
-    ) {
+    private fun handleCameraOpenFailure(generation: Long, error: Exception) {
         AppLogger.error("Unable to open camera", error)
         knownConfig = null
-        resolveCameraOpen(openResolved)
         stop(generation)?.let(::reportFailure)
-    }
-
-    private fun maybeShutdownCameraExecutor() {
-        val shouldShutdown = synchronized(stateLock) {
-            if (released && pendingCameraOpens == 0 && !cameraExecutorShutdown) {
-                cameraExecutorShutdown = true
-                true
-            } else {
-                false
-            }
-        }
-        if (shouldShutdown) {
-            cameraExecutor.shutdown()
-        }
     }
 
     private fun maybeDispatchPreviewFrame(image: android.media.Image) {
@@ -507,12 +391,7 @@ class QuestCameraSession(
         if (now - lastPreviewFrameAtMs < PREVIEW_FRAME_INTERVAL_MS) {
             return
         }
-        if (!previewFrameInFlight.compareAndSet(false, true)) {
-            return
-        }
-
         if (image.planes.size < 3) {
-            previewFrameInFlight.set(false)
             return
         }
         val previewBitmap = image.toPreviewBitmap().let { bitmap ->
@@ -527,7 +406,6 @@ class QuestCameraSession(
         }
         lastPreviewFrameAtMs = now
         onPreviewFrame(previewBitmap)
-        previewFrameInFlight.set(false)
     }
 
     private fun android.media.Image.toPreviewBitmap(): Bitmap {
@@ -638,19 +516,17 @@ class QuestCameraSession(
             ?: candidates.minByOrNull { it.third })?.first
     }
 
-    private fun dispatchStatus(messageId: Int) {
-        onStatusChanged(messageId)
-    }
+    private fun reportFailure(endedAt: Long) = report(endedAt, R.string.status_camera_unavailable)
 
     /**
-     * Reports that the session which ended at [endedAt] failed. It is delivered on the main
+     * Reports why the session which ended at [endedAt] failed. It is delivered on the main
      * thread, and only if no newer session has started or stopped since: an old camera error
      * must not replace the screen of a scan that began after it.
      */
-    private fun reportFailure(endedAt: Long) {
+    private fun report(endedAt: Long, messageId: Int) {
         resultHandler.post {
             val current = synchronized(stateLock) { !released && sessionGeneration == endedAt }
-            if (current) onStatusChanged(R.string.status_camera_unavailable)
+            if (current) onStatusChanged(messageId)
             else AppLogger.debug("Dropped a camera error from an earlier session")
         }
     }
@@ -668,6 +544,11 @@ class QuestCameraSession(
         const val PASSTHROUGH_SOURCE = 0
         const val PREVIEW_FRAME_INTERVAL_MS = 120L
         const val PREVIEW_SAMPLE_STEP = 4
-        const val STOP_JOIN_TIMEOUT_MS = 1_000L
+
+        /**
+         * The one thread that opens, reads and closes the camera, in order, for every window
+         * of the app: the full and the compact window hand the camera over without overlap.
+         */
+        val cameraExecutor: ExecutorService = Executors.newSingleThreadExecutor { task -> Thread(task, "camera") }
     }
 }

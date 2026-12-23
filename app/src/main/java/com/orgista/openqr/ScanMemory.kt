@@ -30,4 +30,29 @@ object ScanMemory {
      */
     var askedForPermission = false
     var permanentDenial = false
+
+    private var explainedPermissions = emptySet<String>()
+    private var unansweredBefore = false
+
+    /**
+     * Call right before asking. [explained] are the permissions Android wants a reason for, so
+     * the user has refused them once; [refusedBefore] is a permanent refusal in an earlier run.
+     */
+    fun permissionRequested(explained: Set<String>, refusedBefore: Boolean) {
+        explainedPermissions = explained
+        if (refusedBefore) unansweredBefore = true
+    }
+
+    /**
+     * Android reports a prompt that was dismissed without an answer exactly like a permanent
+     * refusal: denied, and no reason wanted. It is permanent only when the permission had been
+     * refused before, or when asking again changed nothing. [missing] maps each permission that
+     * is still denied to whether Android now wants a reason for it.
+     */
+    fun isPermanentDenial(missing: Map<String, Boolean>): Boolean {
+        val silent = missing.filterValues { !it }.keys
+        val permanent = silent.any { it in explainedPermissions } || (silent.isNotEmpty() && unansweredBefore)
+        unansweredBefore = silent.isNotEmpty()
+        return permanent
+    }
 }

@@ -116,6 +116,32 @@ class AutoOpenRulesTest {
         assertEquals("c1", list.autoOpenCandidate(4_600, aloneMs = 1_500)?.raw)
     }
 
+    @Test fun `after the system ended the app the code in view waits for a tap`() {
+        val before = AutoOpenGuard()
+        assertFalse(before.isHolding)
+        before.opened("a", 0)
+        assertTrue(before.isHolding)
+        // A new process knows only that some code was opened.
+        val guard = AutoOpenGuard(quietMs = 30_000)
+        guard.restoreAfterProcessDeath()
+        guard.seen(emptyList(), 0)
+        assertTrue("a second process death before any code was seen keeps the hold", guard.isHolding)
+        guard.seen(listOf(code("a")), 100)
+        assertFalse("still looking at the opened code", guard.allows("a"))
+        assertTrue("a code that comes into view later is new", guard.allows("b"))
+        (200L..30_300L step 100).forEach { guard.seen(emptyList(), it) }
+        assertTrue(guard.allows("a"))
+    }
+
+    @Test fun `a restored window in the same process holds nothing extra`() {
+        val guard = AutoOpenGuard()
+        guard.opened("a", 0)
+        guard.restoreAfterProcessDeath()
+        guard.seen(listOf(code("b")), 100)
+        assertTrue(guard.allows("b"))
+        assertFalse(guard.allows("a"))
+    }
+
     @Test fun `the guard keeps no code contents`() {
         val guard = AutoOpenGuard()
         val wifi = "WIFI:S:Cafe;T:WPA;P:secret-pass;;"
