@@ -1,9 +1,14 @@
 package com.orgista.openqr.browser
 
 import android.app.Activity
+import android.content.Context
+import android.content.pm.verify.domain.DomainVerificationManager
+import android.content.pm.verify.domain.DomainVerificationUserState
+import android.os.Build
 import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.icu.text.IDNA
 import android.net.Uri
 import androidx.core.net.toUri
 import com.orgista.openqr.logging.AppLogger
@@ -30,6 +35,12 @@ object LinkRouter {
     // RFC 3986: scheme = ALPHA *( ALPHA / DIGIT / "+" / "-" / "." )
     private val schemePattern = Regex("^[A-Za-z][A-Za-z0-9+.-]*$")
 
+    // A launcher link with nothing after the slashes (instagram://). java.net.URI
+    // rejects the empty authority, so it is matched before URI parsing.
+    private val bareAppLinkPattern = Regex("^([A-Za-z][A-Za-z0-9+.-]*)://$")
+
+    private const val hexDigits = "0123456789abcdefABCDEF"
+
     private val youTubeHosts = setOf("youtube.com", "www.youtube.com", "m.youtube.com", "youtu.be")
 
     const val YOUTUBE_VR_PACKAGE = "com.google.android.apps.youtube.vr.oculus"
@@ -54,8 +65,12 @@ object LinkRouter {
     sealed interface ParsedLink {
         val value: String
 
-        data class Web(override val value: String) : ParsedLink
-        data class App(override val value: String) : ParsedLink
+        data class Web(override val value: String) : ParsedLink {
+            override fun toString(): String = "Web(redacted)"
+        }
+        data class App(override val value: String) : ParsedLink {
+            override fun toString(): String = "App(redacted)"
+        }
     }
 
     /** Pure payload validation. Returns null for anything that must not be launched. */
@@ -63,6 +78,12 @@ object LinkRouter {
         val trimmed = rawValue.trim()
         if (trimmed.isEmpty()) {
             return null
+        }
+
+        bareAppLinkPattern.matchEntire(trimmed)?.let { match ->
+            val bareScheme = match.groupValues[1].lowercase()
+            return if (bareScheme in blockedSchemes || bareScheme in webSchemes) null
+            else ParsedLink.App("$bareScheme://")
         }
 
         val uri = parseUri(trimmed) ?: return null
@@ -82,7 +103,9 @@ object LinkRouter {
             }
             // Intent filters match scheme and host case-sensitively, and QR codes in
             // alphanumeric mode are often all-caps (HTTPS://EXAMPLE.COM/…).
-            val normalized = uri.normalize().toASCIIString()
+            // normalize() resolves "/../" but also merges "//", which breaks links that carry
+            // another address in their path (web.archive.org/web/2020/https://…).
+            val normalized = (if ("//" in uri.rawPath.orEmpty()) uri else uri.normalize()).toASCIIString()
             val authority = uri.rawAuthority
             val lowered = scheme + normalized.substring(rawScheme.length)
                 .replaceFirst("//$authority", "//${authority.lowercase()}")
@@ -99,8 +122,38 @@ object LinkRouter {
         return ParsedLink.App(scheme + uri.toASCIIString().substring(rawScheme.length))
     }
 
+    /**
+     * Printed codes often hold characters java.net.URI refuses and every browser opens: spaces,
+     * "|", "{}", a bare "%". They are escaped behind the host only. A malformed host is still
+     * refused, so the site on the label is always the site that opens.
+     */
+    private fun escapeBehindHost(value: String): String {
+        val scheme = value.indexOf("://")
+        if (scheme < 0) return value
+        val start = value.indexOfAny(charArrayOf('/', '?', '#', '\\'), scheme + 3)
+        // A browser reads a backslash up to the query as a slash, here it stays refused.
+        if (start < 0 || value[start] == '\\') return value
+        var part = '/'
+        return buildString {
+            append(value, 0, start)
+            for (index in start until value.length) {
+                val char = value[index]
+                val escape = when (char) {
+                    '%' -> value.length < index + 3 || !value.substring(index + 1, index + 3).all { it in hexDigits }
+                    '[', ']' -> part == '/'
+                    '\\' -> part != '/'
+                    '#' -> part == '#'
+                    else -> char in "\"<>^`{|}" || Character.isSpaceChar(char)
+                }
+                if (char == '#' || (char == '?' && part == '/')) part = char
+                append(if (escape) URLEncoder.encode(char.toString(), "UTF-8").replace("+", "%20") else char)
+            }
+        }
+    }
+
     /** java.net.URI leaves Unicode (IDN) hosts null; retry with the host punycoded. */
-    private fun parseUri(value: String): URI? {
+    private fun parseUri(raw: String): URI? {
+        val value = if (runCatching { URI(raw) }.isSuccess) raw else escapeBehindHost(raw)
         val uri = runCatching { URI(value) }.getOrNull() ?: return null
         val authority = uri.rawAuthority
         if (uri.host != null || authority == null || '@' in authority) {
@@ -109,7 +162,7 @@ object LinkRouter {
         val colon = authority.lastIndexOf(':').takeIf { it > authority.lastIndexOf(']') } ?: -1
         val host = if (colon >= 0) authority.substring(0, colon) else authority
         val port = if (colon >= 0) authority.substring(colon) else ""
-        val ascii = runCatching { IDN.toASCII(host, IDN.USE_STD3_ASCII_RULES) }.getOrNull() ?: return uri
+        val ascii = hostToAscii(host) ?: return uri
         if (ascii == host) {
             return uri
         }
@@ -120,6 +173,17 @@ object LinkRouter {
         val rebuilt = value.substring(0, start) + ascii + port + value.substring(start + authority.length)
         return runCatching { URI(rebuilt) }.getOrNull()?.takeIf { it.host != null } ?: uri
     }
+
+    /**
+     * java.net.IDN follows the 2003 rules, which turn faß.de into fass.de: another site than
+     * browsers open. Hosts with one of the letters that changed go through the current rules.
+     */
+    private fun hostToAscii(host: String): String? = runCatching {
+        if (host.none { it in "\u00DF\u1E9E\u03C2\u200C\u200D" }) return@runCatching IDN.toASCII(host, IDN.USE_STD3_ASCII_RULES)
+        val info = IDNA.Info()
+        val rules = IDNA.NONTRANSITIONAL_TO_ASCII or IDNA.USE_STD3_RULES or IDNA.CHECK_BIDI or IDNA.CHECK_CONTEXTJ
+        IDNA.getUTS46Instance(rules).nameToASCII(host, StringBuilder(), info).toString().takeUnless { info.hasErrors() }
+    }.getOrNull()
 
     fun isYouTubeHost(host: String?): Boolean =
         host != null && host.lowercase() in youTubeHosts
@@ -228,6 +292,124 @@ object LinkRouter {
         return host == MATTERPORT_SHOW_HOST || host == MATTERPORT_DISCOVER_HOST
     }
 
+    /** Longest site name a button shows in full; the larger title has room for more. */
+    const val CHIP_HOST_MAX = 24
+    const val TITLE_HOST_MAX = 44
+
+    // Second-level labels under which country domains register names (example.co.uk).
+    private val countrySecondLevels = setOf(
+        "ac", "co", "com", "edu", "gob", "go", "gov", "ltd", "mil", "ne", "net", "nhs", "nic", "or", "org", "plc", "sch",
+    )
+
+    // Hosting services that give every customer a subdomain: the customer has to stay readable.
+    private val hostingDomains = setOf(
+        "github.io", "gitlab.io", "pages.dev", "workers.dev", "web.app", "firebaseapp.com", "netlify.app", "vercel.app",
+        "herokuapp.com", "onrender.com", "azurewebsites.net", "cloudfront.net", "myshopify.com", "square.site",
+        "wixsite.com", "wordpress.com", "blogspot.com", "weebly.com", "webflow.io", "notion.site", "carrd.co",
+    )
+
+    /** The part of a host that names who owns it: example.com, example.co.uk, example.github.io. */
+    internal fun registrableDomain(host: String): String {
+        val labels = host.split('.')
+        if (labels.size <= 2 || labels.all { label -> label.all(Char::isDigit) }) return host
+        val countryDomain = labels.last().length == 2 && labels[labels.size - 2] in countrySecondLevels
+        val hosted = labels.takeLast(2).joinToString(".") in hostingDomains
+        return labels.takeLast(if (countryDomain || hosted) 3 else 2).joinToString(".")
+    }
+
+    /**
+     * A site name that fits its label. A host that fits is shown whole, as a browser does.
+     * One that does not fit is cut down to the domain that owns it, so subdomains can never
+     * pass for someone else: "login.bank.com.example.net" becomes "….example.net".
+     */
+    internal fun shortHost(host: String, max: Int): String {
+        if (host.length <= max) return host
+        val owner = registrableDomain(host)
+        return if (owner.length + 2 <= max) "\u2026.$owner" else "\u2026${owner.takeLast(max - 1)}"
+    }
+
+    /** Short destination shown before handoff; never log this label. */
+    fun destinationLabel(rawValue: String, maxHost: Int = CHIP_HOST_MAX): String? = when (val link = parse(rawValue)) {
+        null -> null
+        is ParsedLink.App -> "app"
+        is ParsedLink.Web -> when {
+            isYouTubeUrl(link.value) -> "YouTube"
+            isMetaStoreUrl(rewrite(link.value)) -> "Meta Horizon Store"
+            // The rewritten link is the one that opens.
+            else -> URI(rewrite(link.value)).host?.let { host ->
+                shortHost(host.removePrefix("www.").takeIf { '.' in it } ?: host, maxHost)
+            }
+        }
+    }
+
+    /** Resolve the same destination used by routing, without widening visibility. */
+    fun destinationLabel(rawValue: String, context: Context, maxHost: Int = CHIP_HOST_MAX): String? {
+        val packageManager = context.packageManager
+        val link = parse(rawValue) ?: return null
+        if (link is ParsedLink.App) {
+            return resolvedAppLabel(packageManager, viewIntent(link.value.toUri())) ?: "app"
+        }
+        val url = rewrite(link.value)
+        if (isYouTubeUrl(url) || isMetaStoreUrl(url)) return destinationLabel(rawValue, maxHost)
+        val intent = appIntent(context, url.toUri()) ?: return destinationLabel(rawValue, maxHost)
+        return resolvedAppLabel(packageManager, intent) ?: "app"
+    }
+
+    /** Only app labels, never a browser label or a scheme. Null means unresolved. */
+    fun chipAppLabel(rawValue: String, context: Context): String? {
+        val packageManager = context.packageManager
+        val link = parse(rawValue) ?: return null
+        val intent = when (link) {
+            is ParsedLink.App -> viewIntent(link.value.toUri())
+            is ParsedLink.Web -> appIntent(context, rewrite(link.value).toUri()) ?: return null
+        }
+        return resolvedAppLabel(packageManager, intent)
+    }
+
+    fun hasAppDestination(rawValue: String, context: Context): Boolean = when (val link = parse(rawValue)) {
+        is ParsedLink.App -> true
+        is ParsedLink.Web -> isYouTubeUrl(link.value) || isMetaStoreUrl(rewrite(link.value)) ||
+            appIntent(context, rewrite(link.value).toUri()) != null
+        null -> false
+    }
+
+    internal fun friendlyAppLabel(label: String?, packageName: String, scheme: String?): String? {
+        val text = label?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        if (text.equals(packageName, ignoreCase = true) || text == scheme ||
+            Regex("(?i)\\b(https?|intent|uri|ovr)\\b").containsMatchIn(text) ||
+            Regex("^[a-zA-Z][\\w]*(\\.[\\w]+){2,}$").matches(text)
+        ) return null
+        return text
+    }
+
+    private fun resolvedAppLabel(packageManager: PackageManager, intent: Intent): String? = runCatching {
+        val info = packageManager.resolveActivity(
+            intent, PackageManager.ResolveInfoFlags.of(PackageManager.MATCH_DEFAULT_ONLY.toLong()),
+        )?.activityInfo ?: return@runCatching null
+        friendlyAppLabel(info.loadLabel(packageManager)?.toString(), info.packageName, intent.data?.scheme)
+            ?: friendlyAppLabel(info.applicationInfo.loadLabel(packageManager)?.toString(), info.packageName, intent.data?.scheme)
+    }.getOrNull()
+
+    private fun appIntent(context: Context, uri: Uri): Intent? {
+        val packageManager = context.packageManager
+        val handlers = handlerPackages(packageManager, viewIntent(uri))
+        val browsers = handlerPackages(packageManager, viewIntent(BROWSER_PROBE_URL.toUri()))
+        val apps = handlers - browsers
+        val candidate = apps.singleOrNull() ?: return null
+        return if (shouldForceWebHandler(Build.VERSION.SDK_INT, apps.size,
+                isDomainVerified(context, candidate, uri.host))) viewIntent(uri).setPackage(candidate) else null
+    }
+
+    private fun isDomainVerified(context: Context, packageName: String, host: String?): Boolean {
+        if (Build.VERSION.SDK_INT < 31 || host == null) return false
+        return runCatching {
+            val state = context.getSystemService(DomainVerificationManager::class.java)
+                ?.getDomainVerificationUserState(packageName) ?: return@runCatching false
+            state.isLinkHandlingAllowed &&
+                state.hostToStateMap[host.lowercase()] == DomainVerificationUserState.DOMAIN_STATE_VERIFIED
+        }.getOrDefault(false)
+    }
+
     fun open(activity: Activity, rawValue: String): RouteResult {
         return when (val link = parse(rawValue)) {
             null -> RouteResult.Invalid
@@ -243,7 +425,7 @@ object LinkRouter {
                 val intent = viewIntent(uri).setClassName(YOUTUBE_VR_PACKAGE, component)
                 if (tryStart(activity, intent)) {
                     AppLogger.info("Opened link in YouTube VR")
-                    return RouteResult.Launched(LaunchTarget.YouTubeVr)
+                    return RouteResult.Launched(LaunchTarget.YouTubeVr, "YouTube")
                 }
             }
             AppLogger.warn("YouTube VR handoff failed; falling back to generic routing")
@@ -253,7 +435,7 @@ object LinkRouter {
             // link to the browser; target it explicitly instead.
             if (tryStart(activity, viewIntent(uri).setPackage(META_STORE_PACKAGE))) {
                 AppLogger.info("Opened link in the Meta Horizon Store")
-                return RouteResult.Launched(LaunchTarget.App)
+                return RouteResult.Launched(LaunchTarget.App, "Meta Horizon Store")
             }
             AppLogger.warn("Store handoff failed; falling back to generic routing")
         }
@@ -266,21 +448,21 @@ object LinkRouter {
         val browsers = handlerPackages(packageManager, viewIntent(BROWSER_PROBE_URL.toUri()))
         val apps = handlers - browsers - activity.packageName
 
-        if (apps.size == 1) {
+        if (shouldForceWebHandler(Build.VERSION.SDK_INT, apps.size,
+                apps.singleOrNull()?.let { isDomainVerified(activity, it, uri.host) } == true)) {
             val intent = viewIntent(uri).setPackage(apps.first())
             if (tryStart(activity, intent)) {
                 AppLogger.info("Opened web link in the app that claims it")
-                return RouteResult.Launched(LaunchTarget.App)
+                return RouteResult.Launched(LaunchTarget.App, resolvedAppLabel(packageManager, intent) ?: "app")
             }
         }
 
+        // No resolveActivity() pre-check: package visibility hides apps that claim
+        // specific hosts, and the system chooser, so the check can say "nothing"
+        // for a link that opens fine. Implicit starts are exempt from that filter.
         val intent = viewIntent(uri)
-        if (runCatching { intent.resolveActivity(packageManager) }.getOrNull() == null) {
-            AppLogger.warn("No activity resolved for web link")
-            return RouteResult.NoHandler
-        }
         if (!tryStart(activity, intent)) {
-            AppLogger.error("Web link handoff failed")
+            AppLogger.warn("No activity could open web link")
             return RouteResult.NoHandler
         }
         val target = if (apps.size > 1) LaunchTarget.Chooser else LaunchTarget.Browser
@@ -297,7 +479,7 @@ object LinkRouter {
             return RouteResult.NoHandler
         }
         AppLogger.info("Opened deep link in installed app")
-        return RouteResult.Launched(LaunchTarget.App)
+        return RouteResult.Launched(LaunchTarget.App, resolvedAppLabel(activity.packageManager, intent) ?: "app")
     }
 
     private fun viewIntent(uri: Uri): Intent =
@@ -315,7 +497,7 @@ object LinkRouter {
         } catch (error: SecurityException) {
             false
         } catch (error: RuntimeException) {
-            AppLogger.error("Handoff threw", error)
+            AppLogger.error("Handoff threw")
             false
         }
 
@@ -346,7 +528,13 @@ enum class LaunchTarget {
 }
 
 sealed interface RouteResult {
-    data class Launched(val target: LaunchTarget) : RouteResult
+    data class Launched(val target: LaunchTarget, val appLabel: String? = null) : RouteResult {
+        override fun toString(): String = "Launched(target=$target)"
+    }
     data object Invalid : RouteResult
     data object NoHandler : RouteResult
 }
+
+/** Generic handlers need OS verification; explicit YouTube/Store routes bypass this policy. */
+internal fun shouldForceWebHandler(apiLevel: Int, handlerCount: Int, domainVerified: Boolean): Boolean =
+    handlerCount == 1 && (apiLevel < 31 || domainVerified)

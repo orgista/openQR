@@ -47,6 +47,8 @@ jobs:
         run: |
           if [ -f SHA256SUMS ]; then
             sha256sum --check --strict SHA256SUMS
+            # Every asset must be listed: one left over from an earlier upload is not attested.
+            diff <(sed -E 's/^[0-9a-f]+ [ *]//' SHA256SUMS | sort) <(find . -type f ! -name SHA256SUMS -printf '%P\n' | sort)
           else
             echo "::warning::$TAG has no SHA256SUMS; attesting the assets as published"
           fi

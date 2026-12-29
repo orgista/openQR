@@ -1,7 +1,13 @@
 <?xml version="1.0" encoding="utf-8"?>
-<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    android:installLocation="auto">
 
     <queries>
+        <package android:name="com.google.android.apps.youtube.vr.oculus" />
+        <package android:name="com.oculus.store" />
+        <intent>
+            <action android:name="android.settings.WIFI_ADD_NETWORKS" />
+        </intent>
         <intent>
             <action android:name="android.intent.action.VIEW" />
 
@@ -16,9 +22,6 @@
 
             <data android:scheme="https" />
         </intent>
-
-        <package android:name="com.google.android.apps.youtube.vr.oculus" />
-        <package android:name="com.oculus.store" />
     </queries>
 
     <uses-permission android:name="android.permission.CAMERA" />
@@ -56,11 +59,18 @@
             android:name="com.oculus.supportedDevices"
             android:value="quest3|quest3s" />
 
+        <!-- Store device targets for an uploaded build: the Quest 3 family, Meta VR Glasses and
+             future devices. A build attached to a store submission must include future devices.
+             Without this the dashboard defaulted to every device, so Quest 2 and Pro were listed. -->
+        <meta-data
+            android:name="com.meta.store.defaultDeviceTargets"
+            android:value="quest3+" />
+
         <activity
             android:name=".MainActivity"
             android:allowEmbedded="true"
             android:banner="@drawable/app_banner"
-            android:configChanges="density|keyboard|keyboardHidden|navigation|orientation|screenLayout|screenSize|uiMode"
+            android:configChanges="density|keyboard|keyboardHidden|navigation|orientation|screenLayout|smallestScreenSize|screenSize|uiMode"
             android:exported="true"
             android:icon="@mipmap/ic_launcher"
             android:resizeableActivity="true"
@@ -97,8 +107,28 @@
             <layout
                 android:defaultWidth="384dp"
                 android:defaultHeight="500dp"
-                android:minWidth="384dp"
-                android:minHeight="500dp" />
+                android:minWidth="360dp"
+                android:minHeight="225dp" />
+        </activity>
+
+        <!-- Compact scanner: Horizon OS sizes each panel from its activity's layout. -->
+        <activity
+            android:name=".CompactActivity"
+            android:allowEmbedded="true"
+            android:configChanges="density|keyboard|keyboardHidden|navigation|orientation|screenLayout|smallestScreenSize|screenSize|uiMode"
+            android:exported="false"
+            android:icon="@mipmap/ic_launcher"
+            android:resizeableActivity="true"
+            android:theme="@style/Theme.OpenQR">
+            <meta-data
+                android:name="com.oculus.vrshell.supports_panel_shading"
+                android:value="true" />
+
+            <layout
+                android:defaultWidth="360dp"
+                android:defaultHeight="72dp"
+                android:minWidth="360dp"
+                android:minHeight="64dp" />
         </activity>
     </application>
 

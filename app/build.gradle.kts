@@ -4,6 +4,7 @@ import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
+    id("org.jetbrains.kotlin.plugin.compose")
 }
 
 val versionProperties = Properties().apply {
@@ -20,6 +21,11 @@ val openQrKeystoreFile = providers.environmentVariable("OPENQR_KEYSTORE_FILE")
 val openQrKeystorePass = providers.environmentVariable("OPENQR_KEYSTORE_PASS")
 val openQrKeyAlias = providers.environmentVariable("OPENQR_KEY_ALIAS")
 val openQrKeyPass = providers.environmentVariable("OPENQR_KEY_PASS")
+
+// -PopenqrUnsignedRelease=true builds the release APK without signing it, so the store key
+// can stay on the machine that holds it: sign the output there with apksigner (v2), then
+// verify the certificate. Without the property a release build must be signed here.
+val unsignedRelease = providers.gradleProperty("openqrUnsignedRelease").orNull == "true"
 
 android {
     namespace = "com.orgista.openqr"
@@ -45,6 +51,10 @@ android {
         create("quest") {
             dimension = "distribution"
             targetSdk = 34
+            // Quest headsets are arm64 only, and the Store requires 64-bit binaries.
+            ndk {
+                abiFilters += "arm64-v8a"
+            }
         }
         create("play") {
             dimension = "distribution"
@@ -69,19 +79,23 @@ android {
             applicationIdSuffix = ".debug"
             versionNameSuffix = "-debug"
         }
+        release {
+            isMinifyEnabled = true
+            isShrinkResources = true
+            signingConfig = if (unsignedRelease) null else signingConfigs.getByName("release")
+            proguardFiles(
+                getDefaultProguardFile("proguard-android-optimize.txt"),
+                "proguard-rules.pro"
+            )
+        }
+        // Release-style build signed with the debug key: same R8 and resource shrinking as
+        // release, installable beside the Store app. Declared after release on purpose:
+        // initWith copies release as it is configured at this point.
         create("managed") {
             initWith(getByName("release"))
             applicationIdSuffix = ".debug"
             signingConfig = signingConfigs.getByName("debug")
             matchingFallbacks += listOf("release")
-        }
-        release {
-            isMinifyEnabled = true
-            signingConfig = signingConfigs.getByName("release")
-            proguardFiles(
-                getDefaultProguardFile("proguard-android-optimize.txt"),
-                "proguard-rules.pro"
-            )
         }
     }
 
@@ -92,13 +106,15 @@ android {
 
     buildFeatures {
         buildConfig = true
-        viewBinding = true
+        compose = true
     }
 
     lint {
         // These stay pinned intentionally until Meta's passthrough-camera guidance and
         // the project compileSdk move beyond API 34.
         disable += setOf("GradleDependency", "ObsoleteSdkInt", "OldTargetApi")
+        // The quest flavor is arm64 only on purpose (see the flavor's abiFilters).
+        disable += "ChromeOsAbiSupport"
     }
 
     packaging {
@@ -109,8 +125,13 @@ android {
 }
 
 dependencies {
-    implementation("androidx.activity:activity-ktx:1.9.3")
-    implementation("androidx.appcompat:appcompat:1.8.0")
+    implementation(platform("com.meta.metavrx:metavrx-bom:1.2026.0.0"))
+    implementation("com.meta.metavrx.uiset:uiset-compose-compat")
+
+    implementation(platform("androidx.compose:compose-bom:2026.06.01"))
+    implementation("androidx.compose.ui:ui")
+    implementation("androidx.compose.foundation:foundation")
+    implementation("androidx.activity:activity-compose:1.13.0")
     implementation("androidx.core:core-ktx:1.13.1")
     implementation("com.google.zxing:core:3.5.4")
 
@@ -120,6 +141,8 @@ dependencies {
 val verifyOpenQrReleaseSigning by tasks.registering {
     group = "verification"
     description = "Fails release builds unless the OpenQR upload keystore inputs are configured."
+
+    onlyIf("release signing is done elsewhere (-PopenqrUnsignedRelease=true)") { !unsignedRelease }
 
     doLast {
         val requiredEnv = listOf(

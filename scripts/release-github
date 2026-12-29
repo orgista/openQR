@@ -93,6 +93,7 @@ tg=(); [ -n "$target" ] && tg=(--target "$target")
 
 echo "repo:   $repo"
 echo "tag:    $tag ${pre[*]:-} ${dr[*]:-}"
+echo "target: ${target:-default branch}"
 echo "title:  $title"
 echo "assets: $(for a in "${assets[@]}"; do basename "$a"; done | tr '\n' ' ')"
 echo "notes:  $(wc -l < "$notes" | tr -d ' ') lines from ${notes_file:-CHANGELOG.md}"
